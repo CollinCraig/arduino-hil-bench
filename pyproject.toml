@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arduino-hil-bench"
+version = "0.1.0"
+description = "Physical 5 V Arduino HIL Safety Bench for sitl-mcp-guard"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pymavlink>=2.4",
+    "pyserial>=3.5",
+    "rich>=13.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+hil-hud = "hil_bridge.hud:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
