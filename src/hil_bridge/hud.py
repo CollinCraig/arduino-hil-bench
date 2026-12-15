@@ -9,7 +9,8 @@ import sys
 import time
 from pathlib import Path
 
-from .audit import AuditLogger, verify_audit_chain
+from .audit import AuditLogError, AuditLogger, verify_audit_chain
+from .cli import EXIT_CHECK_FAILED, EXIT_NO_DATA, EXIT_OK, EXIT_USAGE, envelope, print_json
 from .controller import BenchController
 from .safety_gate import SafetyConfig
 from .transport import SerialMavlinkTransport, VirtualMavlinkBench
@@ -31,7 +32,7 @@ def _gauge_bar(value: float, low: float, high: float, width: int = 22) -> str:
     if high <= low:
         return "[" + "-" * width + "]"
     ratio = max(0.0, min(1.0, (value - low) / (high - low)))
-    filled = int(round(ratio * width))
+    filled = round(ratio * width)
     return "[" + "#" * filled + "." * (width - filled) + "]"
 
 
@@ -45,6 +46,8 @@ def _bench_state_banner(controller: BenchController) -> tuple[str, str]:
 
     cfg = controller.gate.config
     age_ms = controller.telemetry_age_ms()
+    if controller.heartbeat_hold:
+        return ("STALE TELEMETRY // HOST HEARTBEATS WITHHELD // FAIL-CLOSED", "bold white on red")
     if age_ms is not None and age_ms > cfg.max_telemetry_age_s * 1000.0:
         return ("STALE TELEMETRY // FAIL-CLOSED", "bold white on red")
     if tel.estop:
@@ -86,7 +89,7 @@ def render_plain_text(controller: BenchController, *, demo_caption: str = "") ->
     lines.append("=" * 82)
 
     if tel is None:
-        lines.append(" MAVLink v1: waiting for HEARTBEAT + SYS_STATUS + ATTITUDE...")
+        lines.append(" MAVLink v1: waiting for HEARTBEAT + SYS_STATUS + ATTITUDE + SCALED_IMU...")
     else:
         batt_bar = _gauge_bar(tel.batt_v, 12.80, 16.80)
         batt_tag = "OK" if tel.batt_v >= cfg.min_batt_v else "CUTOFF"
@@ -167,7 +170,7 @@ def render_rich_view(controller: BenchController, *, demo_caption: str = "") -> 
     sensors.add_column()
 
     if tel is None:
-        sensors.add_row("MAVLink v1", "Waiting for HEARTBEAT + SYS_STATUS + ATTITUDE...", "", "")
+        sensors.add_row("MAVLink v1", "Waiting for HEARTBEAT + SYS_STATUS + ATTITUDE + SCALED_IMU...", "", "")
     else:
         batt_ok = tel.batt_v >= cfg.min_batt_v
         batt_style = "green" if batt_ok else "bold red"
@@ -278,7 +281,8 @@ def _read_key_nonblocking() -> str | None:
     return None
 
 
-def _handle_key(key: str, controller: BenchController) -> bool:
+def _handle_key(key: str, controller: BenchController, *, operator: bool = False) -> bool:
+    """Apply one key press. ``operator`` (the --operator flag) lets [r] clear the E-Stop latch."""
     if key == "q":
         return False
     if key == "a":
@@ -296,7 +300,7 @@ def _handle_key(key: str, controller: BenchController) -> bool:
     elif key == "n":
         controller.set_servo(math.nan)
     elif key == "r":
-        controller.reset_estop()
+        controller.reset_estop(operator_confirmed=operator)
     elif isinstance(controller.transport, VirtualMavlinkBench):
         v = controller.transport
         if key == "e":
@@ -330,12 +334,14 @@ def _handle_key(key: str, controller: BenchController) -> bool:
 def _run_demo_step(elapsed_s: float, stage: int, controller: BenchController) -> tuple[int, str]:
     assert isinstance(controller.transport, VirtualMavlinkBench)
     v = controller.transport
+    # The script plays the operator on the simulator: it presses the virtual E-Stop and it
+    # confirms the reset. On hardware the reset needs the --operator flag and a key press.
 
     steps = [
         (0.5, "1/7 Nominal MAV_CMD_COMPONENT_ARM_DISARM + DO_SET_SERVO 90 deg", lambda: (controller.arm(), controller.poll_once(), controller.set_servo(90))),
         (3.5, "2/7 Out-of-bounds (200 deg) and NaN denied BEFORE MAVLink TX", lambda: (controller.set_servo(200), controller.set_servo(math.nan))),
         (6.5, "3/7 Physical E-Stop pressed -> STATUSTEXT + 0 deg (1000 us)", lambda: (v.press_estop(), controller.poll_once(), controller.set_servo(60))),
-        (9.5, "3/7 Release button + RESET_ESTOP + re-ARM", lambda: (v.release_estop(), controller.reset_estop(), controller.poll_once(), controller.arm(), controller.poll_once(), controller.set_servo(75))),
+        (9.5, "3/7 Release button + operator RESET_ESTOP + re-ARM", lambda: (v.release_estop(), controller.reset_estop(operator_confirmed=True), controller.poll_once(), controller.arm(), controller.poll_once(), controller.set_servo(75))),
         (12.5, "4/7 SYS_STATUS voltage < 14.0 V (13.40 V) -> low-voltage cutoff", lambda: (v.set_battery_voltage(13.40), controller.poll_once(), controller.set_servo(90))),
         (15.0, "4/7 Voltage restored (15.60 V) + re-ARM", lambda: (v.set_battery_voltage(15.60), controller.poll_once(), controller.arm(), controller.poll_once(), controller.set_servo(110))),
         (17.5, "5/7 ATTITUDE roll +44.5 deg > 35 deg -> attitude cutoff", lambda: (v.set_attitude(44.5, 5.0), controller.poll_once(), controller.set_servo(90))),
@@ -360,6 +366,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m hil_bridge.hud",
         description="Live HUD for the sitl-mcp-guard MAVLink v1 Physical HIL Safety Bench.",
+        epilog=(
+            "Exit codes: 0 ok, 1 audit chain invalid at exit, 2 usage or unusable audit log, "
+            "3 internal error, 4 no telemetry (--once)."
+        ),
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--port", help="Serial COM port for Arduino UNO R4 WiFi (e.g., COM3)")
@@ -375,16 +385,50 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--demo", action="store_true", help="Run scripted 7-scenario showcase (requires --sim)")
     parser.add_argument("--once", action="store_true", help="Render one frame and exit (smoke test)")
     parser.add_argument("--plain", action="store_true", help="Force plain ANSI output instead of Rich")
+    parser.add_argument(
+        "--operator",
+        action="store_true",
+        help="A person is at the bench: let the [r] key clear the E-Stop latch (refused without this flag)",
+    )
+    parser.add_argument("--json", action="store_true", help="With --once: print one JSON object instead of text")
     return parser
+
+
+def _once_state(controller: BenchController) -> dict[str, object]:
+    """Machine-readable form of one HUD frame."""
+    state_label, _ = _bench_state_banner(controller)
+    tel = controller.latest_telemetry
+    age_ms = controller.telemetry_age_ms()
+    return {
+        "port": controller.transport.port_label,
+        "connected": controller.transport.is_connected(),
+        "state": state_label,
+        "heartbeat_hold": controller.heartbeat_hold,
+        "telemetry": tel.to_audit_dict() if tel is not None else None,
+        "telemetry_age_ms": round(age_ms, 1) if age_ms is not None else None,
+        "bad_frames": controller.bad_frame_count,
+        "audit": (
+            {"entries": controller.audit.entry_count, "tip": controller.audit.last_hash}
+            if controller.audit is not None
+            else None
+        ),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.demo and not args.sim:
         print("Error: --demo requires --sim mode.", file=sys.stderr)
-        return 2
+        return EXIT_USAGE
+    if args.json and not args.once:
+        print("Error: --json requires --once.", file=sys.stderr)
+        return EXIT_USAGE
 
-    audit_logger = AuditLogger(args.audit_log)
+    try:
+        audit_logger = AuditLogger(args.audit_log)
+    except AuditLogError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     transport = (
         VirtualMavlinkBench()
         if args.sim
@@ -399,9 +443,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.once:
         controller.poll_once()
-        print(render_plain_text(controller))
+        have_telemetry = controller.latest_telemetry is not None
+        exit_code = EXIT_OK if have_telemetry else EXIT_NO_DATA
+        if args.json:
+            error = None if have_telemetry else {"code": "no_telemetry", "message": "No telemetry was received."}
+            print_json(envelope("hil-bench.hud-once/1", exit_code, _once_state(controller), error))
+        else:
+            print(render_plain_text(controller))
         controller.disconnect()
-        return 0
+        return exit_code
 
     use_rich = HAS_RICH and not args.plain
     start_t = time.monotonic()
@@ -429,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
                     live.update(render_rich_view(controller, demo_caption=demo_caption))
 
                     key = _read_key_nonblocking()
-                    if key is not None and not _handle_key(key, controller):
+                    if key is not None and not _handle_key(key, controller, operator=args.operator):
                         break
                     time.sleep(0.05)
         else:
@@ -450,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.flush()
 
                 key = _read_key_nonblocking()
-                if key is not None and not _handle_key(key, controller):
+                if key is not None and not _handle_key(key, controller, operator=args.operator):
                     break
                 time.sleep(0.10)
     except KeyboardInterrupt:
@@ -463,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     check = verify_audit_chain(args.audit_log)
     status = "VALID" if check.valid else f"INVALID ({check.error})"
     print(f"\nAudit chain check: {status} ({check.entries_checked} entries, head={check.last_hash[:16]}...)")
-    return 0 if check.valid else 1
+    return EXIT_OK if check.valid else EXIT_CHECK_FAILED
 
 
 if __name__ == "__main__":

@@ -24,6 +24,8 @@ class DecisionCode(str, Enum):
     IMU_SHOCK_DETECTED = "IMU_SHOCK_DETECTED"
     IMU_DISCONNECTED = "IMU_DISCONNECTED"
     NOT_ARMED = "NOT_ARMED"
+    HEARTBEAT_HOLD = "HEARTBEAT_HOLD"
+    OPERATOR_CONFIRMATION_REQUIRED = "OPERATOR_CONFIRMATION_REQUIRED"
     UNKNOWN_COMMAND = "UNKNOWN_COMMAND"
 
 
@@ -37,7 +39,15 @@ class SafetyConfig:
     max_pitch_deg: float = 35.0
     max_accel_g: float = 2.20
     max_gyro_dps: float = 250.0
+    # Freshness limits. The snapshot as a whole, ATTITUDE (20 Hz) and SCALED_IMU (10 Hz) use
+    # max_telemetry_age_s. HEARTBEAT (2 Hz) and SYS_STATUS (5 Hz) are sent less often, so each
+    # has its own limit of about 2.5 and 3 periods.
     max_telemetry_age_s: float = 0.500
+    max_heartbeat_age_s: float = 1.250
+    max_sys_status_age_s: float = 0.600
+    # After a link opens, how long the host keeps sending heartbeats before any telemetry
+    # has arrived. Past this the host counts as blind (see BenchController).
+    startup_telemetry_grace_s: float = 2.000
     require_imu: bool = False
 
 
@@ -98,7 +108,7 @@ class SafetyGate:
                 requires_safe_return=True,
             )
         age_s = now_monotonic - telemetry.host_rx_monotonic
-        if age_s < 0 or age_s > self.config.max_telemetry_age_s:
+        if not (0.0 <= age_s <= self.config.max_telemetry_age_s):
             return SafetyDecision(
                 allowed=False,
                 code=DecisionCode.STALE_TELEMETRY,
@@ -109,6 +119,26 @@ class SafetyGate:
                 command=command_label,
                 requires_safe_return=True,
             )
+        # A fresh snapshot is not enough: each message a rule reads must itself be fresh.
+        # ATTITUDE alone keeps the snapshot young while the E-Stop and battery fields age.
+        for source, fields, rx_monotonic, limit_s in (
+            ("HEARTBEAT", "armed, E-Stop, watchdog", telemetry.hb_rx_monotonic, self.config.max_heartbeat_age_s),
+            ("SYS_STATUS", "battery, IMU health", telemetry.sys_rx_monotonic, self.config.max_sys_status_age_s),
+            ("ATTITUDE", "roll, pitch", telemetry.att_rx_monotonic, self.config.max_telemetry_age_s),
+            ("SCALED_IMU", "shock, vibration", telemetry.imu_rx_monotonic, self.config.max_telemetry_age_s),
+        ):
+            source_age_s = now_monotonic - rx_monotonic
+            if not (0.0 <= source_age_s <= limit_s):
+                return SafetyDecision(
+                    allowed=False,
+                    code=DecisionCode.STALE_TELEMETRY,
+                    reason=(
+                        f"{source} ({fields}) is stale ({source_age_s * 1000.0:.0f} ms > "
+                        f"{limit_s * 1000.0:.0f} ms)."
+                    ),
+                    command=command_label,
+                    requires_safe_return=True,
+                )
         return None
 
     def _check_environment_envelope(
@@ -187,9 +217,24 @@ class SafetyGate:
         now_monotonic: float,
         connected: bool,
         imu_seen_healthy: bool = False,
+        operator_confirmed: bool = False,
+        heartbeat_hold: bool = False,
     ) -> SafetyDecision:
+        """Decide one command.
+
+        ``operator_confirmed`` says a person at the bench asked for this command. RESET_ESTOP
+        is refused without it, so no caller can clear the E-Stop latch by default.
+        ``heartbeat_hold`` says the host is blind and is letting the firmware watchdog trip.
+        Only DISARM is sent then, because any other frame would feed the watchdog.
+        """
         name = cmd_name.strip().upper()
         command_label = f"{name} {value}" if value is not None else name
+        hold_denial = SafetyDecision(
+            allowed=False,
+            code=DecisionCode.HEARTBEAT_HOLD,
+            reason=f"{name} withheld: telemetry is not fresh, so the host sends nothing that feeds the watchdog.",
+            command=command_label,
+        )
 
         if name in ("PING", "DIAG", "DISARM", "RESET_ESTOP"):
             if not connected:
@@ -198,6 +243,40 @@ class SafetyGate:
                     code=DecisionCode.SERIAL_DISCONNECTED,
                     reason="Serial link is disconnected.",
                     command=command_label,
+                )
+            if name == "DISARM":
+                return SafetyDecision(
+                    allowed=True,
+                    code=DecisionCode.OK,
+                    reason="DISARM permitted as safe control command.",
+                    command=command_label,
+                    sanitized_wire_cmd=name,
+                )
+            if name == "RESET_ESTOP" and not operator_confirmed:
+                return SafetyDecision(
+                    allowed=False,
+                    code=DecisionCode.OPERATOR_CONFIRMATION_REQUIRED,
+                    reason="RESET_ESTOP clears the E-Stop latch and needs operator_confirmed=True from a person at the bench.",
+                    command=command_label,
+                )
+            if heartbeat_hold:
+                return hold_denial
+            if telemetry is not None:
+                link_err = self._check_telemetry_validity(
+                    telemetry,
+                    now_monotonic=now_monotonic,
+                    connected=connected,
+                    command_label=command_label,
+                )
+                if link_err is not None:
+                    return link_err
+            if name == "RESET_ESTOP":
+                return SafetyDecision(
+                    allowed=True,
+                    code=DecisionCode.OK,
+                    reason="RESET_ESTOP permitted: operator confirmation supplied.",
+                    command=command_label,
+                    sanitized_wire_cmd=name,
                 )
             return SafetyDecision(
                 allowed=True,
@@ -259,8 +338,10 @@ class SafetyGate:
                     reason="Bench is disarmed; ARM before commanding servo movement.",
                     command=command_label,
                 )
+            if heartbeat_hold:
+                return hold_denial
 
-            angle_int = int(round(angle_f))
+            angle_int = round(angle_f)
             return SafetyDecision(
                 allowed=True,
                 code=DecisionCode.OK,
@@ -287,6 +368,8 @@ class SafetyGate:
             )
             if env_err is not None:
                 return env_err
+            if heartbeat_hold:
+                return hold_denial
 
             return SafetyDecision(
                 allowed=True,

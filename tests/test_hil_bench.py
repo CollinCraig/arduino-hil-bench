@@ -109,15 +109,27 @@ def test_assembler_rejects_corrupt_crc_and_non_finite_attitude() -> None:
     asm = MavlinkTelemetryAssembler()
     codec = new_mavlink_codec(src_system=1, src_component=1)
 
-    # Valid HEARTBEAT + SYS_STATUS + ATTITUDE
+    # Valid HEARTBEAT + SYS_STATUS + ATTITUDE + SCALED_IMU
     hb = mavlink1.MAVLink_heartbeat_message(2, 3, 0x01, 0, 3, 3).pack(codec)
     sys_msg = mavlink1.MAVLink_sys_status_message(
         0x02000003, 0x02000003, 0x02000003, 100, 15500, -1, 70, 0, 0, 0, 0, 0, 0
     ).pack(codec)
     att = mavlink1.MAVLink_attitude_message(1000, 0.1, -0.1, 0.0, 0.0, 0.0, 0.0).pack(codec)
+    imu = mavlink1.MAVLink_scaled_imu_message(1000, 0, 0, 1000, 0, 0, 0, 0, 0, 0).pack(codec)
 
-    snap, _acks, _st, errs = asm.feed(bytes(hb + sys_msg + att), now_monotonic=10.0)
+    # No snapshot until every source the safety gate reads has been received once
+    partial, _acks0, _st0, errs0 = asm.feed(bytes(hb + sys_msg + att), now_monotonic=9.9)
+    assert partial is None
+    assert errs0 == []
+
+    snap, _acks, _st, errs = asm.feed(bytes(imu), now_monotonic=10.0)
     assert snap is not None
+    assert (snap.hb_rx_monotonic, snap.sys_rx_monotonic, snap.att_rx_monotonic, snap.imu_rx_monotonic) == (
+        9.9,
+        9.9,
+        9.9,
+        10.0,
+    )
     assert errs == []
     assert snap.batt_v == pytest.approx(15.5)
 
@@ -257,8 +269,13 @@ def test_scenario_3_physical_estop_latch_statustext_and_release_reset(tmp_path: 
     assert any("ESTOP LATCHED" in s.text for s in controller.recent_statustexts)
     assert controller.set_servo(60).code == DecisionCode.ESTOP_ACTIVE
 
+    # RESET_ESTOP without operator confirmation never reaches the wire
+    tx_before_reset = len(transport.tx_history)
+    assert controller.reset_estop().code == DecisionCode.OPERATOR_CONFIRMATION_REQUIRED
+    assert len(transport.tx_history) == tx_before_reset
+
     # RESET_ESTOP while physical button is held is denied by hardware COMMAND_ACK + STATUSTEXT
-    controller.reset_estop()
+    assert controller.reset_estop(operator_confirmed=True).allowed is True
     controller.poll_once()
     assert controller.last_ack is not None
     assert controller.last_ack.result == mavlink1.MAV_RESULT_DENIED
@@ -269,9 +286,13 @@ def test_scenario_3_physical_estop_latch_statustext_and_release_reset(tmp_path: 
     transport.release_estop()
     assert controller.arm().code == DecisionCode.ESTOP_ACTIVE
 
-    assert controller.reset_estop().allowed is True
+    assert controller.reset_estop().allowed is False
+    assert transport.estop_latched is True
+    assert controller.reset_estop(operator_confirmed=True).allowed is True
     controller.poll_once()
     assert transport.estop_latched is False
+    assert controller.last_ack.command == mavlink1.MAV_CMD_DO_FLIGHTTERMINATION
+    assert controller.last_ack.result == mavlink1.MAV_RESULT_ACCEPTED
     assert controller.latest_telemetry.armed is False
     assert transport.servo_deg == 0
 
@@ -392,11 +413,15 @@ def test_scenario_7_usb_cable_yank_stale_watchdog_and_reconnect(tmp_path: Path) 
     controller.poll_once()
     assert transport.servo_deg == 115
 
-    # Stale telemetry (> 500 ms) fails closed
+    # Stale telemetry (> 500 ms) fails closed: command denied, one DISARM sent, heartbeats held
     clock.advance(0.600)
     assert controller.set_servo(90).code == DecisionCode.STALE_TELEMETRY
+    assert controller.heartbeat_hold is True
+    assert transport.armed is False
+    assert transport.servo_deg == 0
 
     controller.poll_once()
+    assert controller.heartbeat_hold is False
     assert controller.send_heartbeat(force=True) is True
     controller.poll_once()
 
@@ -435,6 +460,9 @@ def test_diag_request_emits_statustext(tmp_path: Path) -> None:
     controller.poll_once()
     assert controller.last_statustext is not None
     assert "DIAG bus=Wire addr=0x6A" in controller.last_statustext.text
+    assert controller.last_ack is not None
+    assert controller.last_ack.command == mavlink1.MAV_CMD_REQUEST_MESSAGE
+    assert controller.last_ack.result == mavlink1.MAV_RESULT_ACCEPTED
     assert verify_audit_chain(audit.path).valid is True
 
 

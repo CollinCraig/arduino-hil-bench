@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arduino-hil-bench"
-version = "0.1.0"
+version = "0.2.0"
 description = "Physical 5 V Arduino HIL Safety Bench for sitl-mcp-guard"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,10 +17,12 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "ruff>=0.6",
 ]
 
 [project.scripts]
 hil-hud = "hil_bridge.hud:main"
+hil-bench = "hil_bridge.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -28,3 +30,12 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "B", "UP", "RUF", "BLE"]
+# UP042: DecisionCode stays (str, Enum); StrEnum would change what str() of a code prints.
+ignore = ["UP042"]

@@ -45,6 +45,12 @@ class TelemetryFrame:
     armed: bool
     seq: int
     host_rx_monotonic: float
+    # Host receive time of the message each group of fields came from. A frame built without
+    # them reads as infinitely old, so the safety gate fails closed.
+    hb_rx_monotonic: float = -math.inf    # HEARTBEAT: armed, estop, watchdog
+    sys_rx_monotonic: float = -math.inf   # SYS_STATUS: batt_v, imu_ok
+    att_rx_monotonic: float = -math.inf   # ATTITUDE: roll, pitch, yaw
+    imu_rx_monotonic: float = -math.inf   # SCALED_IMU: accel_g, gyro_dps
 
     def to_audit_dict(self) -> dict[str, object]:
         return {
@@ -82,12 +88,12 @@ class StatusTextFrame:
 
 def angle_to_pwm_us(deg: float) -> int:
     clamped = max(0.0, min(180.0, float(deg)))
-    return 1000 + int(round((clamped * 1000.0) / 180.0))
+    return 1000 + round((clamped * 1000.0) / 180.0)
 
 
 def pwm_us_to_angle(pwm_us: int) -> int:
     clamped = max(1000, min(2000, int(pwm_us)))
-    return int(round(((clamped - 1000) * 180.0) / 1000.0))
+    return round(((clamped - 1000) * 180.0) / 1000.0)
 
 
 def new_mavlink_codec(*, src_system: int = 255, src_component: int = 190) -> mavlink1.MAVLink:
@@ -122,6 +128,11 @@ def encode_command_long(
     target_component: int = 1,
     confirmation: int = 0,
 ) -> bytes:
+    """Pack a COMMAND_LONG. A NaN or infinite parameter is refused here, before any byte exists."""
+    params = (param1, param2, param3, param4, param5, param6, param7)
+    for index, value in enumerate(params, start=1):
+        if not math.isfinite(float(value)):
+            raise ProtocolError(f"COMMAND_LONG param{index} must be finite, got {value!r}")
     msg = mavlink1.MAVLink_command_long_message(
         target_system=target_system,
         target_component=target_component,
@@ -139,19 +150,28 @@ def encode_command_long(
 
 
 class MavlinkTelemetryAssembler:
-    """Incremental MAVLink v1 stream parser producing typed TelemetryFrame snapshots."""
+    """Incremental MAVLink v1 stream parser producing typed TelemetryFrame snapshots.
+
+    A snapshot is issued once HEARTBEAT, SYS_STATUS, ATTITUDE and SCALED_IMU have each been
+    received on this link, and it carries the receive time of each source so the safety gate
+    can require every field it reads to be fresh.
+    """
 
     def __init__(self) -> None:
-        self._parser = mavlink1.MAVLink(None)
-        self._parser.robust_parsing = True
-
         self.bad_frame_count: int = 0
         self.msg_counts: dict[str, int] = {}
         self._seq: int = 0
+        self.reset_link()
 
-        self._seen_hb = False
-        self._seen_sys = False
-        self._seen_att = False
+    def reset_link(self) -> None:
+        """Forget parser state and per-source freshness. Call when the link is (re)opened."""
+        self._parser = mavlink1.MAVLink(None)
+        self._parser.robust_parsing = True
+
+        self._hb_rx: float = -math.inf
+        self._sys_rx: float = -math.inf
+        self._att_rx: float = -math.inf
+        self._imu_rx: float = -math.inf
 
         self._t_ms: int = 0
         self._batt_v: float = 0.0
@@ -185,7 +205,7 @@ class MavlinkTelemetryAssembler:
         for b in data:
             try:
                 msg = self._parser.parse_char(bytes((b,)))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - any parser failure is one rejected frame
                 self.bad_frame_count += 1
                 errors.append(f"MAVLink parse error: {exc}")
                 continue
@@ -203,7 +223,7 @@ class MavlinkTelemetryAssembler:
             self.msg_counts[mtype] = self.msg_counts.get(mtype, 0) + 1
 
             if mtype == "HEARTBEAT":
-                self._seen_hb = True
+                self._hb_rx = now_monotonic
                 self._armed = bool(msg.base_mode & mavlink1.MAV_MODE_FLAG_SAFETY_ARMED)
                 self._estop = (msg.custom_mode == CUSTOM_MODE_ESTOP) or (
                     msg.system_status == mavlink1.MAV_STATE_EMERGENCY
@@ -214,7 +234,7 @@ class MavlinkTelemetryAssembler:
                 updated_telemetry = True
 
             elif mtype == "SYS_STATUS":
-                self._seen_sys = True
+                self._sys_rx = now_monotonic
                 self._batt_v = float(msg.voltage_battery) / 1000.0
                 self._imu_ok = (int(msg.onboard_control_sensors_health) & 0x03) == 0x03
                 updated_telemetry = True
@@ -225,7 +245,7 @@ class MavlinkTelemetryAssembler:
                     self.bad_frame_count += 1
                     errors.append("non-finite ATTITUDE field rejected")
                     continue
-                self._seen_att = True
+                self._att_rx = now_monotonic
                 self._t_ms = int(msg.time_boot_ms)
                 self._roll_deg = float(msg.roll) * RAD_TO_DEG
                 self._pitch_deg = float(msg.pitch) * RAD_TO_DEG
@@ -241,6 +261,7 @@ class MavlinkTelemetryAssembler:
                 gz = float(msg.zgyro) / 1000.0
                 self._accel_g = math.sqrt(ax * ax + ay * ay + az * az)
                 self._gyro_dps = math.sqrt(gx * gx + gy * gy + gz * gz) * RAD_TO_DEG
+                self._imu_rx = now_monotonic
                 updated_telemetry = True
 
             elif mtype == "SERVO_OUTPUT_RAW":
@@ -275,7 +296,8 @@ class MavlinkTelemetryAssembler:
                     )
                 )
 
-        if updated_telemetry and self._seen_hb and self._seen_sys and self._seen_att:
+        all_sources_seen = min(self._hb_rx, self._sys_rx, self._att_rx, self._imu_rx) > -math.inf
+        if updated_telemetry and all_sources_seen:
             self._seq += 1
             snapshot = TelemetryFrame(
                 t_ms=self._t_ms,
@@ -293,6 +315,10 @@ class MavlinkTelemetryAssembler:
                 armed=self._armed,
                 seq=self._seq,
                 host_rx_monotonic=now_monotonic,
+                hb_rx_monotonic=self._hb_rx,
+                sys_rx_monotonic=self._sys_rx,
+                att_rx_monotonic=self._att_rx,
+                imu_rx_monotonic=self._imu_rx,
             )
             return snapshot, acks, statuses, errors
 

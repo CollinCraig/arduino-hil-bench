@@ -1,6 +1,8 @@
 """Native MAVLink v1 host safety gate, serial bridge, VirtualMavlinkBench, and HUD."""
 
-from .audit import AuditEntry, AuditLogger, AuditVerificationResult, verify_audit_chain
+__version__ = "0.2.0"
+
+from .audit import AuditEntry, AuditLogError, AuditLogger, AuditVerificationResult, verify_audit_chain
 from .controller import BenchController
 from .protocol import (
     AckFrame,
@@ -29,6 +31,7 @@ __all__ = [
     "AckFrame",
     "ArduinoTransport",
     "AuditEntry",
+    "AuditLogError",
     "AuditLogger",
     "AuditVerificationResult",
     "BenchController",
@@ -46,6 +49,7 @@ __all__ = [
     "TransportDisconnectedError",
     "VirtualArduinoTransport",
     "VirtualMavlinkBench",
+    "__version__",
     "angle_to_pwm_us",
     "encode_command_long",
     "encode_gcs_heartbeat",

@@ -13,12 +13,14 @@ Wire a 5 V USB-C **native MAVLink v1** telemetry and command-validation bench on
 - `COMMAND_ACK` (`id=77`) and `STATUSTEXT` (`id=253`): command acknowledgments and fault/diagnostic alerts (`ESTOP LATCHED`, `WATCHDOG SAFE`, `DIAG bus=...`).
 
 **Inbound (Host -> UNO R4 WiFi):**
-- `HEARTBEAT` (`id=0`): host keepalive refreshing the `1500 ms` autonomous hardware watchdog.
-- `COMMAND_LONG` (`id=76`):
+- `HEARTBEAT` (`id=0`): host keepalive refreshing the `1500 ms` autonomous hardware watchdog. Only a CRC-valid `HEARTBEAT` (9 payload bytes) or `COMMAND_LONG` (33 payload bytes) counts as host activity; malformed and foreign frames do not.
+- `COMMAND_LONG` (`id=76`). Every well-formed command is answered with a `COMMAND_ACK` (`ACCEPTED`, `DENIED`, or `UNSUPPORTED` for an unknown command). `param1` must be exactly `1` or `0` where listed; any other value, including `NaN` and infinity, is `DENIED` with no state change:
   - `MAV_CMD_COMPONENT_ARM_DISARM (400)`: `param1=1` ARM, `param1=0` DISARM (`0 deg` / `1000 us`).
-  - `MAV_CMD_DO_SET_SERVO (183)`: `param1=1` (ch 1), `param2=1000..2000 us`.
-  - `MAV_CMD_DO_FLIGHTTERMINATION (185)`: `param1=1` latch E-Stop, `param1=0` reset E-Stop (succeeds only when `D2` is released `HIGH`).
-  - `MAV_CMD_REQUEST_MESSAGE (512)`: emits `STATUSTEXT` diagnostic dump (`bus`, `addr`, raw `A0`, `D2`).
+  - `MAV_CMD_DO_SET_SERVO (183)`: `param1=1` (ch 1), `param2=1000..2000 us` (finite; values outside the range are clamped). Denied while disarmed, E-Stop latched or watchdog tripped.
+  - `MAV_CMD_DO_FLIGHTTERMINATION (185)`: `param1=1` latch E-Stop, `param1=0` reset E-Stop (succeeds only when `D2` is released `HIGH`; the bench stays disarmed afterwards). The Python host sends the reset only with operator confirmation (`reset_estop(operator_confirmed=True)`, HUD `--operator`).
+  - `MAV_CMD_REQUEST_MESSAGE (512)`: `COMMAND_ACK ACCEPTED`, then a `STATUSTEXT` diagnostic dump (`bus`, `addr`, raw `A0`, `D2`).
+
+The parser, these command rules and the safety state are in `firmware/hil_bench/hil_core.h`. `hil-bench parity` compiles that file on a PC and compares it with `VirtualMavlinkBench` (see the README).
 
 ## 2. Pin Map (Shield-Compatible 1-to-1)
 
@@ -43,10 +45,14 @@ Wire a 5 V USB-C **native MAVLink v1** telemetry and command-validation bench on
 arduino-cli compile --fqbn arduino:renesas_uno:unor4wifi firmware/hil_bench
 arduino-cli upload -p COM3 --fqbn arduino:renesas_uno:unor4wifi firmware/hil_bench
 
-# Run automated live hardware verification
-python scripts/live_hardware_test.py --port COM3
+# Check the firmware core on the PC before flashing (needs gcc or clang)
+hil-bench parity
+
+# Run automated live hardware verification (writes a new audit log; the recorded ones stay as they are)
+python scripts/live_hardware_test.py --port COM3 --audit-log logs/my_live_run.jsonl
 
 # Launch live terminal HUD or offline VirtualMavlinkBench simulator
+# (add --operator when a person is at the bench and may clear the E-Stop latch with [r])
 python -m hil_bridge.hud --port COM3
 python -m hil_bridge.hud --sim
 python -m hil_bridge.hud --sim --demo
