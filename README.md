@@ -1,4 +1,4 @@
-# arduino-hil-bench
+# Arduino MAVLink Telemetry Bench (arduino-hil-bench)
 
 [![CI](https://github.com/CollinCraig/arduino-hil-bench/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/arduino-hil-bench/actions/workflows/ci.yml)
 
