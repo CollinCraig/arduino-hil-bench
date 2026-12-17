@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/CollinCraig/arduino-hil-bench/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/arduino-hil-bench/actions/workflows/ci.yml)
 
+![arduino-hil-bench hardware, fail-closed safety gate, and PC parity overview](docs/assets/arduino-hil-bench-preview.png)
+
 A physical USB-C **MAVLink v1 MCU/IMU telemetry and command-validation bench** built on an **Arduino UNO R4 WiFi** (Renesas RA4M1) and **Adafruit LSM6DSOX 6-DoF IMU**, paired with a Python fail-closed safety gate, SHA-256 hash-chained audit logger, terminal HUD, an offline `VirtualMavlinkBench` for CI, and a parity test that compiles the firmware's own C core on a PC and compares it step by step with that virtual bench.
 
 > **Scope & Honesty Note:** This is an open-loop physical microcontroller + IMU telemetry and command-validation bench, not a closed-loop flight-controller HIL simulator with plant dynamics, and it has not flown on an aircraft. GitHub Actions CI runs offline tests against `VirtualMavlinkBench`, the firmware parity test (the core in `hil_core.h` built with gcc), and SHA-256 audit-chain verification on the recorded bench logs; hardware-in-the-loop serial runs require physical bench hardware. The recorded logs under `logs/` were captured with firmware 0.1.0. The 0.2.0 firmware compiles for the UNO R4 WiFi and its core passes the parity test, but it has not yet been flashed and re-run on the physical bench.
