@@ -6,7 +6,7 @@
 
 A physical USB-C **MAVLink v1 MCU/IMU telemetry and command-validation bench** built on an **Arduino UNO R4 WiFi** (Renesas RA4M1) and **Adafruit LSM6DSOX 6-DoF IMU**, paired with a Python fail-closed safety gate, SHA-256 hash-chained audit logger, terminal HUD, an offline `VirtualMavlinkBench` for CI, and a parity test that compiles the firmware's own C core on a PC and compares it step by step with that virtual bench.
 
-> **Scope & Honesty Note:** This is an open-loop physical microcontroller + IMU telemetry and command-validation bench, not a closed-loop flight-controller HIL simulator with plant dynamics, and it has not flown on an aircraft. GitHub Actions CI runs offline tests against `VirtualMavlinkBench`, the firmware parity test (the core in `hil_core.h` built with gcc), and SHA-256 audit-chain verification on the recorded bench logs; hardware-in-the-loop serial runs require physical bench hardware. The recorded logs under `logs/` were captured with firmware 0.1.0. The 0.2.0 firmware compiles for the UNO R4 WiFi and its core passes the parity test, but it has not yet been flashed and re-run on the physical bench.
+Open-loop UNO R4 WiFi + LSM6DSOX bench. CI runs the offline suite against `VirtualMavlinkBench`, the firmware parity test and audit-chain verification; the committed bench logs come from firmware 0.1.0, and the 0.2.0 core is parity-checked in CI ahead of its next bench run.
 
 ## Hardware & Protocol Architecture
 
@@ -114,7 +114,7 @@ These logs are the 0.1.0 firmware's record and stay byte-identical: the test sui
 # Install editable package + pytest and ruff
 pip install -e ".[dev]"
 
-# Run the offline suite (138 tests, no hardware needed; the parity tests need a C compiler)
+# Run the offline suite (no hardware needed; the parity tests need a C compiler)
 pytest -v
 
 # Self-test, firmware parity and lint
